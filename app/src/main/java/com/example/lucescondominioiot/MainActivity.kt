@@ -1,23 +1,16 @@
 package com.example.lucescondominioiot
 
-import android.Manifest
-import android.annotation.SuppressLint
-import android.bluetooth.BluetoothAdapter
-import android.bluetooth.BluetoothDevice
-import android.bluetooth.BluetoothManager
-import android.bluetooth.BluetoothServerSocket
-import android.bluetooth.BluetoothSocket
-import android.content.ContentValues
-import android.content.Context
 import android.content.pm.PackageManager
-import android.database.sqlite.SQLiteDatabase
-import android.database.sqlite.SQLiteOpenHelper
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -28,45 +21,51 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import java.io.BufferedReader
-import java.io.IOException
-import java.security.MessageDigest
-import java.security.SecureRandom
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import java.util.UUID
+
+// Roles de usuario
+const val ROL_ADMIN = "admin"
+const val ROL_PORTERO = "portero"
+
+// Permiso de Android 17+ para conectarse con otros equipos de la red Wi-Fi
+const val PERMISO_RED_LOCAL = "android.permission.ACCESS_LOCAL_NETWORK"
+
+// Colores de estado
+private val VERDE_SUAVE = Color(0xFFE8F5E9)
+private val NARANJO_SUAVE = Color(0xFFFFF3E0)
+private val AMARILLO_SUAVE = Color(0xFFFFF8E1)
+private val AZUL_SUAVE = Color(0xFFE8EAF6)
+private val GRIS_SUAVE = Color(0xFFECEFF1)
 
 class MainActivity : ComponentActivity() {
 
-    // Pide el permiso de Bluetooth al usuario (obligatorio desde Android 12)
-    private val pedirPermisoBluetooth =
+    // El estado vive en ViewModels: sobrevive a giros de pantalla y recomposiciones
+    private val central: CentralViewModel by viewModels()
+    private val portero: PorteroViewModel by viewModels()
+
+    // Pide el permiso de red local al usuario (obligatorio desde Android 17)
+    private val pedirPermisoRedLocal =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            pedirPermisoBluetooth.launch(Manifest.permission.BLUETOOTH_CONNECT)
+        if (Build.VERSION.SDK_INT >= 37 &&
+            ContextCompat.checkSelfPermission(this, PERMISO_RED_LOCAL) != PackageManager.PERMISSION_GRANTED
+        ) {
+            pedirPermisoRedLocal.launch(PERMISO_RED_LOCAL)
         }
 
         setContent {
-            // Puedes cambiar MaterialTheme por el tema de tu proyecto (ej: LucesCondominioTheme)
             MaterialTheme {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    // llamamos a nuestro composable principal
-                    AppLucesCondominio()
+                    AppLucesCondominio(central, portero)
                 }
             }
         }
@@ -74,40 +73,14 @@ class MainActivity : ComponentActivity() {
 }
 
 // ==========================================
-// COMPOSABLE PRINCIPAL: decide qué pantalla mostrar
+// COMPOSABLE PRINCIPAL: decide qué pantalla mostrar según la sesión activa
 // ==========================================
 @Composable
-fun AppLucesCondominio() {
-    val context = LocalContext.current
-
-    // Base de datos SQLite (se crea una sola vez gracias a remember)
-    val baseDatos = remember { BaseDatos(context) }
-
-    // Variable de estado: usuario que inició sesión (null = nadie ha iniciado sesión)
-    var usuarioActual by rememberSaveable { mutableStateOf<String?>(null) }
-
-    // Variable de estado: true = este teléfono funciona como Nodo IoT (2° dispositivo Android)
-    var modoNodo by rememberSaveable { mutableStateOf(false) }
-
-    val usuario = usuarioActual
-    if (usuario == null) {
-        // Control de acceso: sin login solo se ve esta pantalla
-        PantallaLogin(
-            baseDatos = baseDatos,
-            onLoginCorrecto = { usuarioActual = it }
-        )
-    } else if (modoNodo) {
-        PantallaNodo(
-            baseDatos = baseDatos,
-            onVolver = { modoNodo = false }
-        )
-    } else {
-        PantallaPanel(
-            baseDatos = baseDatos,
-            operador = usuario,
-            onSalir = { usuarioActual = null },
-            onModoNodo = { modoNodo = true }
-        )
+fun AppLucesCondominio(central: CentralViewModel, portero: PorteroViewModel) {
+    when {
+        central.activa -> PantallaAdmin(central)
+        portero.sesionActiva -> PantallaPortero(portero)
+        else -> PantallaLogin(central, portero)
     }
 }
 
@@ -115,50 +88,60 @@ fun AppLucesCondominio() {
 // PANTALLA 1: LOGIN
 // ==========================================
 @Composable
-fun PantallaLogin(baseDatos: BaseDatos, onLoginCorrecto: (String) -> Unit) {
+fun PantallaLogin(central: CentralViewModel, portero: PorteroViewModel) {
+    val scope = rememberCoroutineScope()
+
     // Variables de estado: lo que escribe el usuario
     var usuario by remember { mutableStateOf("") }
     var clave by remember { mutableStateOf("") }
+    var ip by rememberSaveable { mutableStateOf("") }
+    var esCentral by rememberSaveable { mutableStateOf(true) } // true = administrador, false = portero
+    var conectando by remember { mutableStateOf(false) }
+    var mensaje by remember { mutableStateOf("Elige el rol de este teléfono e ingresa") }
 
-    // Variable de estado: mensaje para el usuario
-    var mensaje by remember { mutableStateOf("Ingresa tus credenciales") }
-
-    // Column organiza los elementos de forma vertical
     Column(
         modifier = Modifier
-            .fillMaxSize()          // Ocupa toda la pantalla
-            .safeDrawingPadding()   // No se tapa con la barra de estado
-            .padding(24.dp),        // Margen interno
+            .fillMaxSize()
+            .safeDrawingPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
-        // 1. Título
-        Text(
-            text = "Alumbrado Condominio IoT",
-            style = MaterialTheme.typography.headlineMedium
-        )
-        Text(
-            text = "Acceso seguro (SHA-256 + SQLite)",
-            style = MaterialTheme.typography.bodyMedium
-        )
+        Text(text = "Alumbrado Condominio IoT", style = MaterialTheme.typography.headlineMedium)
+        Text(text = "Acceso seguro por Wi-Fi · canal cifrado", style = MaterialTheme.typography.bodyMedium)
 
-        Spacer(modifier = Modifier.height(24.dp))
+        Spacer(modifier = Modifier.height(20.dp))
 
-        // 2. Campo de texto para el usuario
+        Text(text = "Este teléfono es:", style = MaterialTheme.typography.titleSmall)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth().clickable { esCentral = true }
+        ) {
+            RadioButton(selected = esCentral, onClick = { esCentral = true })
+            Text("Central (administrador)")
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth().clickable { esCentral = false }
+        ) {
+            RadioButton(selected = !esCentral, onClick = { esCentral = false })
+            Text("Portero")
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
         TextField(
             value = usuario,
-            onValueChange = { usuario = it },
+            onValueChange = { usuario = it.take(32) },
             label = { Text("Usuario") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth()
         )
-
         Spacer(modifier = Modifier.height(12.dp))
-
-        // 3. Campo de texto para la contraseña (se muestra con puntos)
         TextField(
             value = clave,
-            onValueChange = { clave = it },
+            onValueChange = { clave = it.take(64) },
             label = { Text("Contraseña") },
             singleLine = true,
             visualTransformation = PasswordVisualTransformation(),
@@ -166,176 +149,96 @@ fun PantallaLogin(baseDatos: BaseDatos, onLoginCorrecto: (String) -> Unit) {
             modifier = Modifier.fillMaxWidth()
         )
 
+        // El portero debe indicar la IP del teléfono central
+        if (!esCentral) {
+            Spacer(modifier = Modifier.height(12.dp))
+            TextField(
+                value = ip,
+                onValueChange = { ip = it.trim().take(15) },
+                label = { Text("IP de la central (ej: 192.168.1.20)") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Text(
+                text = "La IP aparece en la pantalla del administrador. En el emulador usa 10.0.2.2",
+                style = MaterialTheme.typography.bodySmall
+            )
+        }
+
         Spacer(modifier = Modifier.height(16.dp))
 
-        // 4. Botón para iniciar sesión
         Button(
+            enabled = !conectando,
             onClick = {
                 val nombre = usuario.trim()
-                if (baseDatos.validarUsuario(nombre, clave)) {
-                    baseDatos.guardarEvento("Inicio de sesión ($nombre)")
-                    onLoginCorrecto(nombre)
+                if (nombre.isEmpty() || clave.isEmpty()) {
+                    mensaje = "Escribe usuario y contraseña"
+                    return@Button
+                }
+                if (esCentral) {
+                    // El administrador se valida en la base de datos de este teléfono
+                    when (central.baseDatos.validarUsuario(nombre, clave)) {
+                        null -> {
+                            central.registrar("Acceso denegado a '$nombre' en la central")
+                            mensaje = "Usuario o contraseña incorrectos"
+                        }
+                        ROL_ADMIN -> central.iniciar(nombre)
+                        else -> mensaje = "Este usuario no es administrador"
+                    }
                 } else {
-                    mensaje = "Usuario o contraseña incorrectos"
+                    // El portero se valida en la central, a través de la red Wi-Fi
+                    conectando = true
+                    mensaje = "Conectando con la central..."
+                    scope.launch {
+                        val error = portero.iniciarSesion(ip.trim(), nombre, clave)
+                        conectando = false
+                        if (error != null) mensaje = error
+                    }
                 }
             },
             modifier = Modifier.fillMaxWidth()
         ) {
-            Text("Iniciar sesión")
-        }
-
-        Spacer(modifier = Modifier.height(8.dp))
-
-        // 5. Botón para registrar un nuevo operador
-        OutlinedButton(
-            onClick = {
-                val nombre = usuario.trim()
-                mensaje = when {
-                    nombre.length < 3 || clave.length < 4 ->
-                        "Usuario mín. 3 caracteres y contraseña mín. 4"
-                    baseDatos.registrarUsuario(nombre, clave) -> "Operador \"$nombre\" registrado"
-                    else -> "Ese usuario ya existe"
-                }
-            },
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("Registrar nuevo operador")
+            Text(if (conectando) "Conectando..." else "Iniciar sesión")
         }
 
         Spacer(modifier = Modifier.height(16.dp))
-
-        // 6. Texto que muestra el mensaje actualizado
         Text(text = mensaje)
     }
 }
 
 // ==========================================
-// PANTALLA 2: PANEL DE CONTROL IOT
+// PANTALLA 2: ADMINISTRADOR (teléfono central)
 // ==========================================
-@SuppressLint("MissingPermission")
 @Composable
-fun PantallaPanel(
-    baseDatos: BaseDatos,
-    operador: String,
-    onSalir: () -> Unit,
-    onModoNodo: () -> Unit
-) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope() // Para tareas que tardan (Bluetooth) sin congelar la pantalla
-    val bluetooth = remember { ConexionBluetooth(context) }
+fun PantallaAdmin(vm: CentralViewModel) {
+    // Variables de estado del formulario de usuarios (solo de la pantalla)
+    var nuevoUsuario by remember { mutableStateOf("") }
+    var nuevaClave by remember { mutableStateOf("") }
+    var nuevoRol by remember { mutableStateOf(ROL_PORTERO) }
+    var mensajeUsuarios by remember { mutableStateOf("") }
 
-    // Variables de estado del panel
-    var conectado by remember { mutableStateOf(false) }
-    var estadoConexion by remember { mutableStateOf("Desconectado (modo simulación)") }
-    var lucesEncendidas by remember { mutableStateOf<Boolean?>(null) } // null = según sensor / sin datos
-    var modo by remember { mutableStateOf("AUTOMÁTICO (Sensor LDR)") }
-    var menuAbierto by remember { mutableStateOf(false) }
-    var dispositivoElegido by remember { mutableStateOf<BluetoothDevice?>(null) }
-    val dispositivos = remember { mutableStateListOf<BluetoothDevice>() }
-    val historial = remember { mutableStateListOf<String>().apply { addAll(baseDatos.obtenerHistorial()) } }
+    val conectado = vm.estadoNodo == EstadoConexionNodo.CONECTADO
+    val simulacion = vm.estadoNodo == EstadoConexionNodo.SIMULACION
+    val sinConfirmar = !conectado && !simulacion   // hay nodo configurado, pero está caído
 
-    // Guarda un evento en SQLite y refresca la lista en pantalla
-    fun registrar(evento: String) {
-        baseDatos.guardarEvento(evento)
-        historial.clear()
-        historial.addAll(baseDatos.obtenerHistorial())
-    }
-
-    // Busca los dispositivos Bluetooth ya vinculados en el teléfono (ej: HC-05)
-    fun buscarDispositivos() {
-        dispositivos.clear()
-        dispositivos.addAll(bluetooth.dispositivosVinculados())
-        if (dispositivos.isEmpty()) {
-            estadoConexion = "Sin dispositivos (vincula el HC-05, activa el Bluetooth y da el permiso)"
-        }
-    }
-
-    // Conecta con el HC-05 y luego se queda escuchando lo que envía el Arduino
-    fun conectar(dispositivo: BluetoothDevice) {
-        estadoConexion = "Conectando a ${dispositivo.name}..."
-        scope.launch {
-            val ok = withContext(Dispatchers.IO) { bluetooth.conectar(dispositivo) }
-            if (!ok) {
-                estadoConexion = "No se pudo conectar (modo simulación)"
-                return@launch
-            }
-            conectado = true
-            estadoConexion = "Conectado a ${dispositivo.name}"
-            registrar("Conectado a ${dispositivo.name}")
-
-            // Ciclo de lectura: cada línea que envía el Arduino con println()
-            while (true) {
-                val linea = withContext(Dispatchers.IO) { bluetooth.leerLinea() } ?: break
-                if (linea.isBlank()) continue
-                registrar("Arduino: $linea")
-                val estado = interpretarTrama(linea)
-                estado.luces?.let { lucesEncendidas = it }
-                estado.modo?.let { modo = it }
-            }
-
-            // Si llegamos aquí sin haber pulsado "Desconectar", se perdió la conexión
-            if (conectado) {
-                conectado = false
-                bluetooth.desconectar()
-                estadoConexion = "Conexión perdida (modo simulación)"
-            }
-        }
-    }
-
-    fun desconectar() {
-        conectado = false
-        bluetooth.desconectar()
-        estadoConexion = "Desconectado (modo simulación)"
-    }
-
-    // Envía 'A', '1' o '0' al Arduino. Sin conexión, simula la respuesta.
-    fun enviarComando(comando: Char) {
-        if (conectado) {
-            scope.launch {
-                val ok = withContext(Dispatchers.IO) { bluetooth.enviar(comando) }
-                registrar(if (ok) "Comando '$comando' enviado" else "Error al enviar '$comando'")
-            }
-        } else {
-            val estado = simularComando(comando)
-            lucesEncendidas = estado.luces
-            estado.modo?.let { modo = it }
-            registrar("[Simulación] Comando '$comando' -> $modo")
-        }
-    }
-
-    // Al salir de esta pantalla se cierra la conexión Bluetooth
-    DisposableEffect(Unit) {
-        buscarDispositivos()
-        onDispose { bluetooth.desconectar() }
-    }
-
-    Column(
+    LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .safeDrawingPadding()
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // 1. Cabecera con el operador y botón para salir
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(text = "Operador: $operador", style = MaterialTheme.typography.titleMedium)
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = {
-                    desconectar()
-                    onModoNodo()
-                }) {
-                    Text("Modo nodo")
-                }
+        // 1. Cabecera
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(text = "Administrador: ${vm.operador}", style = MaterialTheme.typography.titleMedium)
                 Button(
-                    onClick = {
-                        desconectar()
-                        registrar("Cierre de sesión ($operador)")
-                        onSalir()
-                    },
+                    onClick = { vm.cerrarSesion() },
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD32F2F))
                 ) {
                     Text("Salir")
@@ -343,265 +246,269 @@ fun PantallaPanel(
             }
         }
 
-        // 2. Selección y conexión del módulo HC-05
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = dispositivoElegido?.let { "${it.name} (${it.address})" }
-                        ?: "Toca aquí para elegir el HC-05",
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(enabled = !conectado) {
-                            buscarDispositivos()
-                            menuAbierto = true
-                        }
-                        .padding(12.dp)
+        // 2. Central Wi-Fi y seguridad del transporte
+        item {
+            TarjetaInfo(
+                titulo = "Central Wi-Fi · ${vm.estadoServidor}",
+                contenido = "IP para los porteros: ${vm.ipPropia} (puerto $PUERTO_CENTRAL)\n" +
+                    "Porteros conectados: " + (if (vm.porteros.isEmpty()) "ninguno" else vm.porteros.joinToString(", ")) +
+                    "\n🔒 Canal con porteros cifrado (AES-256-GCM) con integridad por mensaje"
+            )
+        }
+
+        // 3. Nodo IoT real: ESP32 (Wi-Fi) + Arduino UNO (LDR y relés)
+        item {
+            TarjetaInfo(
+                titulo = "Nodo ESP32 + Arduino · " + when (vm.estadoNodo) {
+                    EstadoConexionNodo.CONECTADO -> "CONECTADO"
+                    EstadoConexionNodo.CONECTANDO -> "CONECTANDO"
+                    EstadoConexionNodo.RECONECTANDO -> "SIN CONEXIÓN"
+                    EstadoConexionNodo.SIMULACION -> "SIMULACIÓN"
+                },
+                contenido = vm.detalleNodo,
+                colorFondo = when (vm.estadoNodo) {
+                    EstadoConexionNodo.CONECTADO -> VERDE_SUAVE
+                    EstadoConexionNodo.SIMULACION -> AZUL_SUAVE
+                    else -> NARANJO_SUAVE
+                }
+            )
+        }
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextField(
+                    value = vm.ipNodo,
+                    onValueChange = { vm.ipNodo = it.trim().take(15) },
+                    label = { Text("IP del ESP32") },
+                    singleLine = true,
+                    enabled = !vm.nodoActivo,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                    modifier = Modifier.weight(1f)
                 )
-                DropdownMenu(expanded = menuAbierto, onDismissRequest = { menuAbierto = false }) {
-                    dispositivos.forEach { dispositivo ->
-                        DropdownMenuItem(
-                            text = { Text("${dispositivo.name} (${dispositivo.address})") },
-                            onClick = {
-                                dispositivoElegido = dispositivo
-                                menuAbierto = false
-                            }
-                        )
+                if (vm.nodoActivo) {
+                    OutlinedButton(onClick = { vm.desconectarNodo() }) { Text("Desconectar") }
+                } else {
+                    Button(onClick = { vm.conectarNodo() }) { Text("Conectar") }
+                }
+            }
+        }
+
+        // 4. Resumen de las luces
+        item {
+            val encendidas = vm.luces.count { it.encendida }
+            TarjetaInfo(
+                titulo = "Luces del condominio" + when {
+                    conectado -> " (Arduino real)"
+                    simulacion -> " (SIMULACIÓN)"
+                    else -> " (último estado conocido)"
+                },
+                contenido = "$encendidas de $N_LUCES encendidas · ${vm.luces.count { it.auto }} en automático" + when {
+                    sinConfirmar -> "\nSin confirmar desde ${vm.ultimaActualizacion?.let { hora(it) } ?: "-"}: las órdenes quedan en cola"
+                    simulacion -> "\nSin conexión con el ESP32: los botones NO controlan el Arduino"
+                    else -> vm.ultimaActualizacion?.let { "\nActualizado: ${hora(it)}" } ?: ""
+                },
+                colorFondo = if (sinConfirmar) GRIS_SUAVE else if (encendidas > 0) AMARILLO_SUAVE else AZUL_SUAVE
+            )
+        }
+
+        // 5. Órdenes en cola (nodo caído)
+        if (vm.ordenesEnCola.isNotEmpty()) item {
+            TarjetaInfo(
+                titulo = "Órdenes en cola (${vm.ordenesEnCola.size})",
+                contenido = vm.ordenesEnCola.joinToString("\n") + "\nSe enviarán al reconectar. Vencen a los 2 min.",
+                colorFondo = NARANJO_SUAVE
+            )
+        }
+
+        // 6. Sensor LDR: valor real si hay nodo, interruptor de simulación si no
+        if (conectado) item {
+            TarjetaInfo(
+                titulo = "Sensor LDR (Arduino)",
+                contenido = vm.valorLdr?.let { "Lectura: $it / 1023" } ?: "Esperando lectura..."
+            )
+        } else if (simulacion) item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Simular LDR tapado (está oscuro)")
+                Switch(checked = vm.oscuroSimulado, onCheckedChange = { vm.simularOscuridad(it) })
+            }
+        }
+
+        // 7. Control de cada luz: Encender / Apagar / Automático
+        items(N_LUCES) { i ->
+            TarjetaLuz(
+                numero = i + 1,
+                nombre = NOMBRES_LUCES[i],
+                estado = vm.luces[i],
+                habilitado = true,
+                sinConfirmar = sinConfirmar,
+                onComando = { orden -> vm.aplicarComando("L${i + 1}$orden", "Admin") }
+            )
+        }
+
+        // 8. Control de todas las luces a la vez
+        item {
+            ControlTodas(habilitado = true, onComando = { orden -> vm.aplicarComando(orden.toString(), "Admin") })
+            if (vm.mensajeOrden.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(text = vm.mensajeOrden, style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+
+        // 9. Gestión de usuarios (solo el administrador puede crear usuarios)
+        item {
+            Text(text = "Usuarios", style = MaterialTheme.typography.titleMedium)
+            Text(text = vm.usuarios.joinToString("\n"), style = MaterialTheme.typography.bodySmall)
+        }
+        item {
+            TextField(
+                value = nuevoUsuario,
+                onValueChange = { nuevoUsuario = it.take(32) },
+                label = { Text("Nuevo usuario") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+        item {
+            TextField(
+                value = nuevaClave,
+                onValueChange = { nuevaClave = it.take(64) },
+                label = { Text("Contraseña (mín. 8 caracteres)") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                RadioButton(selected = nuevoRol == ROL_PORTERO, onClick = { nuevoRol = ROL_PORTERO })
+                Text("Portero", modifier = Modifier.clickable { nuevoRol = ROL_PORTERO })
+                Spacer(modifier = Modifier.width(16.dp))
+                RadioButton(selected = nuevoRol == ROL_ADMIN, onClick = { nuevoRol = ROL_ADMIN })
+                Text("Administrador", modifier = Modifier.clickable { nuevoRol = ROL_ADMIN })
+            }
+        }
+        item {
+            OutlinedButton(
+                onClick = {
+                    val nombre = nuevoUsuario.trim()
+                    mensajeUsuarios = when {
+                        !Regex("[A-Za-z0-9_.-]{3,32}").matches(nombre) ->
+                            "Usuario: 3 a 32 caracteres (letras, números, punto, guion)"
+                        nuevaClave.length < 8 -> "La contraseña debe tener al menos 8 caracteres"
+                        vm.crearUsuario(nombre, nuevaClave, nuevoRol) -> {
+                            nuevoUsuario = ""
+                            nuevaClave = ""
+                            "Usuario \"$nombre\" creado como $nuevoRol"
+                        }
+                        else -> "Ese usuario ya existe"
                     }
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Crear usuario")
+            }
+            if (mensajeUsuarios.isNotEmpty()) Text(text = mensajeUsuarios)
+        }
+
+        // 10. Historial guardado en SQLite + respaldo en almacenamiento externo
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(text = "Historial (SQLite)", style = MaterialTheme.typography.titleMedium)
+                Row {
+                    TextButton(onClick = { vm.sincronizarRespaldo("manual") }) { Text("Respaldar") }
+                    TextButton(onClick = { vm.limpiarHistorial() }) { Text("Limpiar") }
                 }
             }
-            Button(onClick = {
-                val elegido = dispositivoElegido
-                when {
-                    conectado -> desconectar()
-                    elegido == null -> estadoConexion = "Primero elige un dispositivo"
-                    else -> conectar(elegido)
-                }
-            }) {
-                Text(if (conectado) "Desconectar" else "Conectar")
-            }
+            if (vm.estadoRespaldo.isNotEmpty()) Text(text = vm.estadoRespaldo, style = MaterialTheme.typography.bodySmall)
         }
-        Text(
-            text = "Bluetooth: $estadoConexion",
-            color = if (conectado) Color(0xFF2E7D32) else Color(0xFFE65100)
-        )
-
-        // 3. Tarjetas con el estado actual
-        TarjetaInfo(
-            titulo = "Luces del condominio",
-            contenido = when (lucesEncendidas) {
-                true -> "ENCENDIDAS"
-                false -> "APAGADAS"
-                null -> "Según sensor / esperando datos"
-            },
-            colorFondo = if (lucesEncendidas == true) Color(0xFFFFF8E1) else Color(0xFFE8EAF6)
-        )
-        TarjetaInfo(titulo = "Modo de operación", contenido = modo)
-
-        // 4. Botones de control (los mismos comandos que espera el Arduino)
-        Button(onClick = { enviarComando('A') }, modifier = Modifier.fillMaxWidth()) {
-            Text("Modo automático - sensor LDR ('A')")
-        }
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { enviarComando('1') }, modifier = Modifier.weight(1f)) {
-                Text("Prender ('1')")
-            }
-            Button(onClick = { enviarComando('0') }, modifier = Modifier.weight(1f)) {
-                Text("Apagar ('0')")
-            }
-        }
-
-        // 5. Historial guardado en SQLite
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(text = "Historial (SQLite)", style = MaterialTheme.typography.titleMedium)
-            TextButton(onClick = {
-                baseDatos.limpiarHistorial()
-                historial.clear()
-            }) {
-                Text("Limpiar")
-            }
-        }
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f) // Ocupa el espacio que queda
-        ) {
-            items(historial) { evento ->
-                Text(text = evento, style = MaterialTheme.typography.bodySmall)
-                HorizontalDivider()
-            }
+        items(vm.historial) { evento ->
+            Text(text = evento, style = MaterialTheme.typography.bodySmall)
+            HorizontalDivider()
         }
     }
 }
 
 // ==========================================
-// PANTALLA 3: NODO IOT (segundo teléfono Android)
-// Este teléfono hace el papel del Arduino + HC-05: recibe 'A', '1', '0'
-// y responde con la misma telemetría que envía el Arduino.
+// PANTALLA 3: PORTERO (segundo teléfono)
+// Solo puede ver el estado, prender o apagar las luces y dejarlas en automático.
 // ==========================================
 @Composable
-fun PantallaNodo(baseDatos: BaseDatos, onVolver: () -> Unit) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val bluetooth = remember { ConexionBluetooth(context) }
-
-    // Variables de estado del nodo
-    var activo by remember { mutableStateOf(false) }      // esperando o conectado
-    var conectado by remember { mutableStateOf(false) }   // el panel está conectado
-    var estado by remember { mutableStateOf("Detenido") }
-    var modoAuto by remember { mutableStateOf(true) }
-    var oscuro by remember { mutableStateOf(false) }      // simula el sensor LDR tapado
-    var lucesEncendidas by remember { mutableStateOf(false) }
-
-    // Arma el mismo mensaje que imprime el Arduino
-    fun trama(): String {
-        val luces = if (lucesEncendidas) "ON" else "OFF"
-        val modo = if (modoAuto) "AUTO" else "MANUAL $luces"
-        return "[TELEMETRIA] Luces: $luces | Modo: $modo"
-    }
-
-    // Guarda el estado en SQLite y lo envía al panel si está conectado
-    fun enviarEstado() {
-        val linea = trama()
-        baseDatos.guardarEvento("Nodo: $linea")
-        if (conectado) {
-            scope.launch(Dispatchers.IO) { bluetooth.enviarTexto(linea) }
-        }
-    }
-
-    // Misma lógica que procesarComando() del Arduino
-    fun aplicarComando(comando: Char) {
-        when (comando) {
-            'A' -> modoAuto = true
-            '1' -> { modoAuto = false; lucesEncendidas = true }
-            '0' -> { modoAuto = false; lucesEncendidas = false }
-        }
-        if (modoAuto) lucesEncendidas = oscuro
-        enviarEstado()
-    }
-
-    fun iniciar() {
-        activo = true
-        estado = "Esperando que el panel se conecte..."
-        scope.launch {
-            val ok = withContext(Dispatchers.IO) { bluetooth.esperarConexion() }
-            if (!ok) {
-                if (activo) estado = "No se pudo iniciar (revisa Bluetooth y permiso)"
-                activo = false
-                return@launch
-            }
-            conectado = true
-            estado = "Panel de control conectado"
-            enviarEstado()
-
-            // Ciclo de lectura: un carácter por comando
-            while (true) {
-                val leido = withContext(Dispatchers.IO) { bluetooth.leerCaracter() }
-                if (leido < 0) break
-                val comando = leido.toChar()
-                if (comando == 'A' || comando == '1' || comando == '0') aplicarComando(comando)
-            }
-
-            conectado = false
-            bluetooth.desconectar()
-            if (activo) estado = "El panel se desconectó"
-            activo = false
-        }
-    }
-
-    fun detener() {
-        activo = false
-        conectado = false
-        bluetooth.desconectar()
-        estado = "Detenido"
-    }
-
-    // Al salir de esta pantalla se cierra la conexión
-    DisposableEffect(Unit) {
-        onDispose { bluetooth.desconectar() }
-    }
-
+fun PantallaPortero(vm: PorteroViewModel) {
     Column(
         modifier = Modifier
             .fillMaxSize()
             .safeDrawingPadding()
+            .verticalScroll(rememberScrollState())
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // 1. Título
-        Text(text = "Nodo IoT (tablero de luces)", style = MaterialTheme.typography.headlineSmall)
-        Text(
-            text = "Este teléfono reemplaza al Arduino + HC-05. En el otro teléfono, " +
-                "vincula este equipo en Ajustes > Bluetooth y elígelo en \"Conectar\".",
-            style = MaterialTheme.typography.bodyMedium
-        )
-
-        // 2. Iniciar / detener el nodo
-        Button(
-            onClick = { if (activo) detener() else iniciar() },
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text(if (activo) "Detener nodo" else "Iniciar nodo")
-        }
-        Text(
-            text = "Estado: $estado",
-            color = if (conectado) Color(0xFF2E7D32) else Color(0xFFE65100)
-        )
-
-        // 3. Estado actual del nodo
-        TarjetaInfo(
-            titulo = "Luces del condominio",
-            contenido = if (lucesEncendidas) "ENCENDIDAS" else "APAGADAS",
-            colorFondo = if (lucesEncendidas) Color(0xFFFFF8E1) else Color(0xFFE8EAF6)
-        )
-        TarjetaInfo(
-            titulo = "Modo de operación",
-            contenido = if (modoAuto) "AUTOMÁTICO (Sensor LDR)" else "MANUAL"
-        )
-
-        // 4. Simulación del sensor LDR
+        // 1. Cabecera
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("Sensor LDR tapado (está oscuro)")
-            Switch(
-                checked = oscuro,
-                onCheckedChange = {
-                    oscuro = it
-                    if (modoAuto) {
-                        lucesEncendidas = it
-                        enviarEstado()
-                    }
+            Text(text = "Portero: ${vm.operador}", style = MaterialTheme.typography.titleMedium)
+            Button(
+                onClick = { vm.salir() },
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD32F2F))
+            ) {
+                Text("Salir")
+            }
+        }
+
+        // 2. Estado de la conexión
+        TarjetaInfo(
+            titulo = if (vm.conectado) "Conectado a la central ${vm.ipCentral}" else "Sin conexión con la central",
+            contenido = if (vm.conectado) {
+                "🔒 Canal cifrado AES-256-GCM · integridad verificada en cada mensaje" + when (vm.estadoNodo) {
+                    EstadoConexionNodo.CONECTADO -> "\nNodo de luces: en línea"
+                    EstadoConexionNodo.SIMULACION -> "\nNodo de luces: modo simulación"
+                    null -> ""
+                    else -> "\nNodo de luces: desconectado (las órdenes quedan en cola en la central)"
                 }
+            } else {
+                vm.estadoConexion.ifEmpty { "Reconectando..." } +
+                    "\nSe muestra el último estado conocido" + (vm.ultimaActualizacion?.let { " (${hora(it)})" } ?: "")
+            },
+            colorFondo = if (vm.conectado) VERDE_SUAVE else NARANJO_SUAVE
+        )
+
+        // 3. Cada luz con su estado y sus tres controles (prender, apagar, automático)
+        for (i in 0 until N_LUCES) {
+            TarjetaLuz(
+                numero = i + 1,
+                nombre = NOMBRES_LUCES[i],
+                estado = vm.luces[i],
+                habilitado = vm.conectado,
+                sinConfirmar = !vm.conectado,
+                onComando = { orden -> vm.enviarComando("L${i + 1}$orden") }
             )
         }
 
-        Spacer(modifier = Modifier.weight(1f))
+        // 4. Todas las luces a la vez
+        ControlTodas(habilitado = vm.conectado, onComando = { orden -> vm.enviarComando(orden.toString()) })
 
-        // 5. Volver al panel de control
-        OutlinedButton(
-            onClick = {
-                detener()
-                onVolver()
-            },
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("Volver al panel de control")
-        }
+        // 5. Mensaje de resultado
+        if (vm.mensaje.isNotEmpty()) Text(text = vm.mensaje)
     }
 }
 
-// Tarjeta reutilizable (igual que ExerciseCard de la práctica)
+// Tarjeta reutilizable
 @Composable
-fun TarjetaInfo(titulo: String, contenido: String, colorFondo: Color = Color(0xFFE8EAF6)) {
+fun TarjetaInfo(titulo: String, contenido: String, colorFondo: Color = AZUL_SUAVE) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
@@ -615,245 +522,86 @@ fun TarjetaInfo(titulo: String, contenido: String, colorFondo: Color = Color(0xF
     }
 }
 
-// ==========================================
-// FUNCIONES Y CLASES DE APOYO
-// ==========================================
-
-// Estado que se obtiene de un mensaje del Arduino (null = no cambia)
-data class EstadoArduino(val luces: Boolean?, val modo: String?)
-
-// Lee mensajes como "[TELEMETRIA] Luces: ON | Modo: AUTO"
-fun interpretarTrama(trama: String): EstadoArduino {
-    val texto = trama.uppercase()
-    val luces = when {
-        "LUCES: ON" in texto || "MANUAL ON" in texto -> true
-        "LUCES: OFF" in texto || "MANUAL OFF" in texto -> false
-        else -> null
-    }
-    val modo = when {
-        "MANUAL ON" in texto -> "MANUAL ON"
-        "MANUAL OFF" in texto -> "MANUAL OFF"
-        "MANUAL" in texto -> "MANUAL"
-        "AUTO" in texto -> "AUTOMÁTICO (Sensor LDR)"
-        else -> null
-    }
-    return EstadoArduino(luces, modo)
-}
-
-// Respuesta simulada cuando no hay HC-05 conectado (para el emulador o la demostración)
-fun simularComando(comando: Char): EstadoArduino = when (comando) {
-    'A' -> EstadoArduino(luces = null, modo = "AUTOMÁTICO (Sensor LDR)")
-    '1' -> EstadoArduino(luces = true, modo = "MANUAL ON")
-    '0' -> EstadoArduino(luces = false, modo = "MANUAL OFF")
-    else -> EstadoArduino(luces = null, modo = null)
-}
-
-// Maneja la conexión Bluetooth clásica con el módulo HC-05
-class ConexionBluetooth(private val context: Context) {
-
-    // UUID estándar del perfil SPP (puerto serie por Bluetooth) que usa el HC-05
-    private val uuidSPP: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
-
-    private val adaptador: BluetoothAdapter? =
-        (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
-
-    @Volatile private var servidor: BluetoothServerSocket? = null
-    @Volatile private var socket: BluetoothSocket? = null
-    @Volatile private var lector: BufferedReader? = null
-
-    private fun tienePermiso(): Boolean =
-        Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
-            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) ==
-            PackageManager.PERMISSION_GRANTED
-
-    @SuppressLint("MissingPermission")
-    fun dispositivosVinculados(): List<BluetoothDevice> {
-        if (adaptador == null || !adaptador.isEnabled || !tienePermiso()) return emptyList()
-        return adaptador.bondedDevices.toList()
-    }
-
-    // Tarda 1-3 segundos: se llama desde Dispatchers.IO
-    @SuppressLint("MissingPermission")
-    fun conectar(dispositivo: BluetoothDevice): Boolean {
-        if (!tienePermiso()) return false
-        return try {
-            val nuevoSocket = dispositivo.createRfcommSocketToServiceRecord(uuidSPP)
-            socket = nuevoSocket
-            nuevoSocket.connect()
-            lector = nuevoSocket.inputStream.bufferedReader()
-            true
-        } catch (e: IOException) {
-            desconectar()
-            false
-        }
-    }
-
-    fun enviar(comando: Char): Boolean = try {
-        val salida = socket?.outputStream
-        if (salida == null) {
-            false
-        } else {
-            salida.write(comando.code)
-            salida.flush()
-            true
-        }
-    } catch (e: IOException) {
-        false
-    }
-
-    // MODO NODO: espera a que el panel de control (otro teléfono) se conecte
-    @SuppressLint("MissingPermission")
-    fun esperarConexion(): Boolean {
-        if (adaptador == null || !adaptador.isEnabled || !tienePermiso()) return false
-        return try {
-            val nuevoServidor = adaptador.listenUsingRfcommWithServiceRecord("NodoLucesCondominio", uuidSPP)
-            servidor = nuevoServidor
-            val nuevoSocket = nuevoServidor.accept() // se queda esperando aquí
-            nuevoServidor.close()
-            servidor = null
-            socket = nuevoSocket
-            lector = nuevoSocket.inputStream.bufferedReader()
-            true
-        } catch (e: IOException) {
-            desconectar()
-            false
-        }
-    }
-
-    // Envía una línea de texto (como println() del Arduino)
-    fun enviarTexto(linea: String): Boolean = try {
-        val salida = socket?.outputStream
-        if (salida == null) {
-            false
-        } else {
-            salida.write("$linea\n".toByteArray())
-            salida.flush()
-            true
-        }
-    } catch (e: IOException) {
-        false
-    }
-
-    // Espera hasta recibir una línea. Devuelve null si la conexión se cerró.
-    fun leerLinea(): String? = try {
-        lector?.readLine()?.trim()
-    } catch (e: IOException) {
-        null
-    }
-
-    // Lee un solo carácter (comando). Devuelve -1 si la conexión se cerró.
-    fun leerCaracter(): Int = try {
-        lector?.read() ?: -1
-    } catch (e: IOException) {
-        -1
-    }
-
-    fun desconectar() {
-        try {
-            servidor?.close()
-            socket?.close()
-        } catch (e: IOException) {
-            // ya estaba cerrado
-        }
-        servidor = null
-        socket = null
-        lector = null
-    }
-}
-
-// Base de datos SQLite: usuarios (contraseñas cifradas) e historial de eventos
-class BaseDatos(context: Context) : SQLiteOpenHelper(context, "CondominioIoT.db", null, 2) {
-
-    override fun onCreate(db: SQLiteDatabase) {
-        db.execSQL(
-            "CREATE TABLE usuarios (" +
-                "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
-                "username TEXT UNIQUE NOT NULL, " +
-                "salt TEXT NOT NULL, " +
-                "password_hash TEXT NOT NULL)"
+// Tarjeta de una luz: muestra su estado y tiene los botones Encender / Apagar / Auto.
+// El botón del modo activo se ve relleno; los otros, solo con borde.
+// sinConfirmar = el dato es el último conocido (no hay conexión): se muestra en gris.
+@Composable
+fun TarjetaLuz(
+    numero: Int,
+    nombre: String,
+    estado: EstadoLuz?,
+    habilitado: Boolean,
+    sinConfirmar: Boolean = false,
+    onComando: (Char) -> Unit
+) {
+    val encendida = estado?.encendida == true
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = when {
+                sinConfirmar -> GRIS_SUAVE
+                encendida -> AMARILLO_SUAVE
+                else -> AZUL_SUAVE
+            }
         )
-        db.execSQL(
-            "CREATE TABLE telemetria (" +
-                "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
-                "fecha_hora TEXT NOT NULL, " +
-                "evento TEXT NOT NULL)"
-        )
-        // Usuario por defecto: admin / 1234
-        insertarUsuario(db, "admin", "1234")
-    }
-
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        db.execSQL("DROP TABLE IF EXISTS usuarios")
-        db.execSQL("DROP TABLE IF EXISTS telemetria")
-        onCreate(db)
-    }
-
-    fun registrarUsuario(usuario: String, clave: String): Boolean =
-        insertarUsuario(writableDatabase, usuario, clave)
-
-    // Consulta parametrizada (?) para evitar inyección SQL
-    fun validarUsuario(usuario: String, clave: String): Boolean {
-        readableDatabase.rawQuery(
-            "SELECT salt, password_hash FROM usuarios WHERE username = ?",
-            arrayOf(usuario)
-        ).use { cursor ->
-            if (!cursor.moveToFirst()) return false
-            val salt = cursor.getString(0)
-            val hashGuardado = cursor.getString(1)
-            return MessageDigest.isEqual(
-                cifrar(clave, salt).toByteArray(),
-                hashGuardado.toByteArray()
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(text = "Luz $numero · $nombre", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    text = if (estado == null) "—" else if (encendida) "ENCENDIDA" else "APAGADA",
+                    color = if (sinConfirmar) Color(0xFF78909C) else if (encendida) Color(0xFFE65100) else Color(0xFF455A64),
+                    style = MaterialTheme.typography.labelLarge
+                )
+            }
+            Text(
+                text = when {
+                    estado == null -> "Esperando datos..."
+                    estado.auto -> "Modo: AUTOMÁTICO (sensor LDR)"
+                    else -> "Modo: MANUAL"
+                } + if (sinConfirmar && estado != null) " · sin confirmar" else "",
+                style = MaterialTheme.typography.bodySmall
             )
-        }
-    }
-
-    private fun insertarUsuario(db: SQLiteDatabase, usuario: String, clave: String): Boolean {
-        val salt = generarSalt()
-        val valores = ContentValues().apply {
-            put("username", usuario)
-            put("salt", salt)
-            put("password_hash", cifrar(clave, salt))
-        }
-        return db.insert("usuarios", null, valores) != -1L
-    }
-
-    // Salt aleatorio: dos usuarios con la misma clave tienen hashes distintos
-    private fun generarSalt(): String {
-        val bytes = ByteArray(16)
-        SecureRandom().nextBytes(bytes)
-        return bytes.joinToString("") { "%02x".format(it) }
-    }
-
-    // SHA-256: la contraseña nunca se guarda en texto plano (ISO 27400)
-    private fun cifrar(clave: String, salt: String): String =
-        MessageDigest.getInstance("SHA-256")
-            .digest((salt + clave).toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
-
-    fun guardarEvento(evento: String) {
-        println("[LOG] $evento") // También aparece en Logcat
-        val fecha = SimpleDateFormat("dd/MM HH:mm:ss", Locale.getDefault()).format(Date())
-        val valores = ContentValues().apply {
-            put("fecha_hora", fecha)
-            put("evento", evento)
-        }
-        writableDatabase.insert("telemetria", null, valores)
-    }
-
-    fun obtenerHistorial(): List<String> {
-        val lista = mutableListOf<String>()
-        readableDatabase.rawQuery(
-            "SELECT fecha_hora, evento FROM telemetria ORDER BY id DESC LIMIT 50",
-            null
-        ).use { cursor ->
-            while (cursor.moveToNext()) {
-                lista.add("[${cursor.getString(0)}] ${cursor.getString(1)}")
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                BotonModo("Encender", activo = estado != null && !estado.auto && estado.encendida, habilitado) { onComando('1') }
+                BotonModo("Apagar", activo = estado != null && !estado.auto && !estado.encendida, habilitado) { onComando('0') }
+                BotonModo("Auto", activo = estado?.auto == true, habilitado) { onComando('A') }
             }
         }
-        return lista
     }
+}
 
-    fun limpiarHistorial() {
-        writableDatabase.delete("telemetria", null, null)
+// Botón de modo: relleno si es el modo activo, con borde si no
+@Composable
+fun RowScope.BotonModo(texto: String, activo: Boolean, habilitado: Boolean, onClick: () -> Unit) {
+    val relleno = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
+    if (activo) {
+        Button(onClick = onClick, enabled = habilitado, contentPadding = relleno, modifier = Modifier.weight(1f)) {
+            Text(texto)
+        }
+    } else {
+        OutlinedButton(onClick = onClick, enabled = habilitado, contentPadding = relleno, modifier = Modifier.weight(1f)) {
+            Text(texto)
+        }
+    }
+}
+
+// Botones para mandar la misma orden a todas las luces
+@Composable
+fun ControlTodas(habilitado: Boolean, onComando: (Char) -> Unit) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Text(text = "Todas las luces", style = MaterialTheme.typography.titleSmall)
+        Spacer(modifier = Modifier.height(4.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            BotonModo("Encender", activo = false, habilitado) { onComando('1') }
+            BotonModo("Apagar", activo = false, habilitado) { onComando('0') }
+            BotonModo("Auto", activo = false, habilitado) { onComando('A') }
+        }
     }
 }

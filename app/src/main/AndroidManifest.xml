@@ -2,24 +2,19 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Android 11 o inferior -->
-    <uses-permission
-        android:name="android.permission.BLUETOOTH"
-        android:maxSdkVersion="30" />
-    <uses-permission
-        android:name="android.permission.BLUETOOTH_ADMIN"
-        android:maxSdkVersion="30" />
+    <!-- Comunicación por la red Wi-Fi entre la central (admin) y los porteros -->
+    <uses-permission android:name="android.permission.INTERNET" />
 
-    <!-- Android 12 o superior (se pide en tiempo de ejecución desde MainActivity) -->
-    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <!-- Leer el estado de la red para mostrar la IP de la central -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
-    <!-- La app usa Bluetooth, pero también funciona sin él (modo simulación / emulador) -->
-    <uses-feature
-        android:name="android.hardware.bluetooth"
-        android:required="false" />
+    <!-- Android 17+: permiso para comunicarse con otros equipos de la red local -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
 
+    <!-- allowBackup="false": la base de datos (hashes de contraseñas e historial) no sale del
+         teléfono por copias de seguridad del sistema. El respaldo del historial lo hace la app. -->
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
@@ -28,8 +23,10 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.LucesCondominioIOT">
 
+        <!-- configChanges: al girar el teléfono no se corta la conexión -->
         <activity
             android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
             android:exported="true"
             android:theme="@android:style/Theme.Material.Light.NoActionBar">
             <intent-filter>

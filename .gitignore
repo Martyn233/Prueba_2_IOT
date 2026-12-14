@@ -16,3 +16,6 @@ local.properties
 
 # Material del informe (no se sube a GitHub)
 /LucesCondominio/
+
+# Paquetes ZIP generados para enviar el proyecto (copias de lo que ya está en el repositorio)
+*.zip

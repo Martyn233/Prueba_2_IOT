@@ -1,37 +1,71 @@
 # Alumbrado Condominio IoT
 
-App Android (Kotlin + Jetpack Compose) para monitorear y controlar las luces de un condominio.
-Un nodo IoT (Arduino UNO + sensor LDR + HC-05, o un segundo teléfono en "Modo nodo")
-enciende las luces según la oscuridad, y la app permite forzarlas manualmente y ver su estado.
+App Android (Kotlin + Jetpack Compose) para controlar **4 luces** de un condominio. Un Arduino UNO con un sensor LDR
+y un módulo relé de 4 canales controla las luces; un ESP32 hace de puente Wi-Fi hacia el teléfono **central**
+(administrador), y otros teléfonos con rol **portero** se conectan a la central. Cada luz puede encenderse, apagarse
+o quedar en automático (sigue al sensor LDR).
 
-TI3042 Aplicaciones Móviles para IoT · Evaluación Sumativa Unidad 2
+TI3042 Aplicaciones Móviles para IoT · Evaluación Unidad 4
 
-## Funcionalidades
+## Contenido
 
-- Login y registro de operadores (SQLite, contraseñas con SHA-256 + salt).
-- Conexión Bluetooth clásica (SPP) con el HC-05 o con otro teléfono Android.
-- Comandos: `A` automático (sensor LDR), `1` encender, `0` apagar.
-- Telemetría en tiempo real (`[TELEMETRIA] Luces: ON | Modo: AUTO`).
-- Historial de eventos con fecha y hora guardado en SQLite.
-- Modo nodo: un segundo teléfono simula el tablero (Arduino + HC-05).
-- Modo simulación cuando no hay nada conectado (sirve en el emulador).
+| Carpeta | Qué hay |
+|---|---|
+| `app/` | Código de la app Android (proyecto de Android Studio) |
+| `hardware/` | Sketches del Arduino UNO y del ESP32, simulador del nodo y `EXPLICACION.md` (conexiones) |
+| `entrega_pruebas/` | **APK lista para instalar** (`apk/LucesCondominioIoT-v1.0.apk`) y guía de pruebas con el hardware (`LEEME_PRUEBAS.md`) |
+| `informe/` | Informe en Word y PDF |
 
-## Cómo probarlo
+## Opción 1: solo instalar la app (sin Android Studio)
 
-1. Instalar la app en dos teléfonos Android y vincularlos en Ajustes > Bluetooth.
-2. Entrar con el usuario `admin` y la contraseña `1234`.
-3. Teléfono 2: botón **Modo nodo** > **Iniciar nodo**.
-4. Teléfono 1: elegir el teléfono 2 en la lista > **Conectar**.
-5. Usar los botones `A`, `1` y `0`, y el interruptor "Sensor LDR tapado" del teléfono 2.
+Copiar `entrega_pruebas/apk/LucesCondominioIoT-v1.0.apk` al teléfono (Android 7.0 o superior), abrirla y permitir
+"Instalar apps desconocidas". Usuarios: **admin / 1234** (central) y **portero / 1234** (portero).
 
-## Seguridad (ISO/IEC 27400)
+## Opción 2: abrir y ejecutar el proyecto en Android Studio
 
-- Contraseñas nunca en texto plano: SHA-256 con salt aleatorio por usuario.
-- Control de acceso: sin login no se accede al panel ni al modo nodo.
-- Permiso `BLUETOOTH_CONNECT` pedido en tiempo de ejecución (Android 12+).
-- Consultas SQL parametrizadas contra inyección SQL.
-- Bluetooth requiere vinculación previa con PIN.
+1. Descomprimir el ZIP en una ruta **sin tildes ni espacios** (ej.: `C:\proyectos\lucescondominioIOT`).
+2. Android Studio (versión reciente, compatible con Android Gradle Plugin 9.5) → **File → Open** → elegir la carpeta
+   que contiene `settings.gradle.kts`.
+3. Esperar el **Gradle Sync**. La primera vez descarga Gradle 9.6, el JDK 25 y las librerías: necesita Internet y puede
+   tardar varios minutos. Si pide instalar el **Android SDK Platform 37**, aceptar.
+4. Crear un emulador (Device Manager → por ejemplo Pixel 8 con Android 17) o conectar un teléfono con
+   *Depuración USB* activada.
+5. Presionar **Run ▶** (configuración `app`).
 
-## Capturas
+Desde la terminal también se puede compilar y probar:
 
-_(Agregar aquí capturas del login, el panel y el modo nodo.)_
+```
+gradlew.bat assembleDebug        (la APK queda en app\build\outputs\apk\debug\)
+gradlew.bat testDebugUnitTest    (29 pruebas automatizadas)
+```
+
+### Probar sin el Arduino
+
+- **Modo simulación:** entrar como `admin` sin conectar el nodo. El interruptor "Simular LDR tapado" hace de sensor.
+- **Simulador del nodo:** con Python 3, ejecutar `python hardware/simulador_nodo.py` en el PC. En la app central usar como
+  IP del ESP32 `10.0.2.2` (emulador) o la IP del PC (teléfono en la misma red). Escribir `oscuro` o `luz` en la consola.
+
+### Con el hardware real
+
+Seguir `entrega_pruebas/LEEME_PRUEBAS.md`: armado, carga de los sketches (hay que poner el Wi-Fi en
+`esp32_puente_wifi.ino`), puesta en marcha y lista de pruebas.
+
+## Código de la app
+
+| Archivo | Responsabilidad |
+|---|---|
+| `MainActivity.kt` | Interfaz (login, panel del administrador, panel del portero) |
+| `CentralViewModel.kt` | Lógica de la central: nodo ESP32, porteros, cola de órdenes, reconexión, respaldo |
+| `PorteroViewModel.kt` | Sesión del portero con reconexión automática |
+| `Protocolo.kt` | Órdenes, tramas de telemetría y validación estricta |
+| `Seguridad.kt` | Cifrado AES-256-GCM, integridad por mensaje y claves de sesión |
+| `Red.kt` | Sockets TCP (central ↔ ESP32 en el puerto 5001, portero ↔ central en el 5000) |
+| `BaseDatos.kt` | SQLite: usuarios (SHA-256 + salt), historial y último estado |
+
+## Seguridad
+
+- Canal portero ↔ central cifrado con **AES-256-GCM**; cada mensaje lleva integridad y número de secuencia (se rechazan
+  mensajes alterados, repetidos o reordenados).
+- Login por reto: la contraseña nunca viaja por la red. Contraseñas guardadas con SHA-256 y salt.
+- Roles: el portero solo puede encender, apagar o dejar en automático. Lista blanca de comandos y límite de órdenes.
+- Historial de eventos en SQLite, respaldado en CSV en el almacenamiento externo de la app.
